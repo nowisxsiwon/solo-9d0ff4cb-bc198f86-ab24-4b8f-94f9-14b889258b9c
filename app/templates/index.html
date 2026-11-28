@@ -42,6 +42,7 @@
 <body>
   <h1>NetworkPolicy 清理演练（单命名空间）</h1>
   <p class="muted">录入 Pod 标签与最多 {{ max_policies }} 条策略，勾选可删项后点击清理：求解器按当前标签找数量最大的等价删除组。规则：未被策略选中的方向默认放行；被选中时取各策略对端的并集；连通须同时满足发端出站与收端入站；忽略端口。</p>
+  <p class="muted"><a href="{{ connectivity_url }}">去大规模连通查询页</a></p>
 
   {% if error %}
   <div class="banner err">输入有误：{{ error }}</div>

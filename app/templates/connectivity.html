@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetworkPolicy 连通查询（单命名空间）</title>
+  <style>
+    :root { --line: #d0d7de; --bg: #f6f8fa; --ok: #1a7f37; --bad: #cf222e; --muted: #656d76; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; color: #1f2328; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    h2 { font-size: 16px; margin: 24px 0 8px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .panel { border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; background: #fff; }
+    .row { display: grid; gap: 8px; align-items: start; padding: 10px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px; background: var(--bg); }
+    .policy-row { grid-template-columns: 150px 150px 130px 1fr 1fr 90px; }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input[type=text], input[type=number], textarea, select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; font-size: 13px; background: #fff; }
+    textarea { min-height: 64px; resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .checks { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+    button { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: #f6f8fa; cursor: pointer; font: inherit; }
+    button.primary { background: #0969da; color: #fff; border-color: #0969da; font-weight: 600; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-remove { background: #fff; color: var(--bad); }
+    .toolbar { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+    .banner { padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; }
+    .banner.ok { background: #dafbe1; border: 1px solid #4ac26b; }
+    .banner.err { background: #ffebe9; border: 1px solid #ff8182; }
+    .banner.info { background: #ddf4ff; border: 1px solid #54aeff; }
+    table.links { border-collapse: collapse; font-size: 13px; }
+    table.links th, table.links td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+    table.links th { background: var(--bg); }
+    td.blocked { color: var(--bad); font-weight: 600; }
+    .pager { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; font-size: 13px; }
+    .pager input[type=number] { width: 92px; }
+    .filters { display: grid; grid-template-columns: 1fr 1fr 140px; gap: 10px; align-items: end; }
+    code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    ul.help { font-size: 13px; color: var(--muted); margin: 6px 0; padding-left: 20px; }
+    .nav a { font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>NetworkPolicy 连通查询（单命名空间）</h1>
+  <p class="muted">批量粘贴 Pod 与策略，查询被 NetworkPolicy 拦住的有序链路（发端 → 收端，含 Pod 到自身）。规则：未被策略选中的方向默认放行；被选中时取各策略对端的并集；连通须同时满足发端出站与收端入站；忽略端口。</p>
+  <p class="nav muted"><a href="{{ url_for('index') }}">去等价清理页</a></p>
+  {% if error %}
+  <div class="banner err">输入有误：{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('connectivity.query') }}" id="query-form">
+    <input type="hidden" name="page" id="page-input" value="{{ result.page if result else 1 }}">
+
+    <div class="panel">
+      <h2 style="margin-top:0">Pod 批量输入</h2>
+      <div class="muted" style="margin-bottom:8px">
+        每行一个 Pod：<code>名称 key=value,key=value</code>（标签可省略，用空格分隔）；空行和 <code>#</code> 注释行忽略。支持数千个 Pod。
+      </div>
+      <textarea name="pods_text" style="min-height:180px">{{ view.pods_text }}</textarea>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">NetworkPolicy（最多 {{ max_policies }} 条，当前 <span id="policy-count">{{ view.policies|length }}</span> 条）</h2>
+      <ul class="help">
+        <li>Pod 选择器：留空表示选中本命名空间全部 Pod；否则填 <code>key=value,key=value</code>。</li>
+        <li>入站/出站对端：每行一个对端选择器（行内逗号分隔多个标签）；<code>*</code> 单独一行表示全选；留空表示该方向没有允许对端（选中即拒绝）。</li>
+        <li>每条策略至少启用入站或出站一个方向。</li>
+      </ul>
+      <div id="policy-container">
+        {% for policy in view.policies %}
+        <div class="row policy-row">
+          <label class="field">策略名
+            <input type="text" data-field="policy_name_{i}" value="{{ policy.name }}">
+          </label>
+          <label class="field">Pod 选择器
+            <input type="text" data-field="policy_selector_{i}" value="{{ policy.selector_text }}">
+          </label>
+          <div class="checks">
+            <label><input type="checkbox" data-field="policy_ingress_{i}" {% if policy.ingress %}checked{% endif %}> 入站</label>
+            <label><input type="checkbox" data-field="policy_egress_{i}" {% if policy.egress %}checked{% endif %}> 出站</label>
+          </div>
+          <label class="field">入站对端（每行一个）
+            <textarea data-field="policy_ingress_peers_{i}">{{ policy.ingress_peers_text }}</textarea>
+          </label>
+          <label class="field">出站对端（每行一个）
+            <textarea data-field="policy_egress_peers_{i}">{{ policy.egress_peers_text }}</textarea>
+          </label>
+          <button type="button" class="btn-remove" onclick="removeRow(this)">删除行</button>
+        </div>
+        {% endfor %}
+      </div>
+      <div class="toolbar">
+        <button type="button" id="add-policy-btn" onclick="addPolicy()">添加策略</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 style="margin-top:0">筛选（等值标签）</h2>
+      <div class="filters">
+        <label class="field">发端筛选
+          <input type="text" name="source_filter" value="{{ view.source_filter }}" placeholder="如 app=web,tier=frontend">
+        </label>
+        <label class="field">收端筛选
+          <input type="text" name="destination_filter" value="{{ view.destination_filter }}" placeholder="如 app=db">
+        </label>
+        <label class="field">每页条数
+          <select name="page_size">
+            {% for size in page_sizes %}
+            <option value="{{ size }}" {% if view.page_size == size %}selected{% endif %}>{{ size }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="muted" style="margin-top:8px">筛选留空表示不限；多个标签用逗号分隔，须同时满足。</div>
+      <div class="toolbar">
+        <button type="submit" class="primary" onclick="setPage(1)">查询阻断链路</button>
+        <a href="{{ url_for('connectivity.index') }}"><button type="button">重置为演练数据</button></a>
+      </div>
+    </div>
+  </form>
+
+  {% if result %}
+  <div class="banner {{ 'info' if result.total else 'ok' }}">
+    共 <strong>{{ result.total }}</strong> 条阻断链路（发端 {{ result.source_count }} 个 × 收端 {{ result.destination_count }} 个候选），
+    第 {{ result.page }} / {{ result.total_pages }} 页，按发端名、再按收端名升序。
+    {% if result.clamped %}<br>请求的页码超出范围，已显示末页。{% endif %}
+  </div>
+
+  <div class="panel">
+    <h2 style="margin-top:0">阻断链路</h2>
+    {% if result.rows %}
+    <table class="links">
+      <thead><tr><th>发端</th><th>收端</th><th>结果</th></tr></thead>
+      <tbody>
+        {% for source, destination in result.rows %}
+        <tr><td>{{ source }}</td><td>{{ destination }}</td><td class="blocked">阻断</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">当前筛选下没有被阻断的链路。</div>
+    {% endif %}
+
+    <div class="pager">
+      <button type="button" onclick="goToPage(1)" {% if result.page <= 1 %}disabled{% endif %}>首页</button>
+      <button type="button" onclick="goToPage({{ result.page - 1 }})" {% if result.page <= 1 %}disabled{% endif %}>上一页</button>
+      <span>第 {{ result.page }} / {{ result.total_pages }} 页</span>
+      <button type="button" onclick="goToPage({{ result.page + 1 }})" {% if result.page >= result.total_pages %}disabled{% endif %}>下一页</button>
+      <button type="button" onclick="goToPage({{ result.total_pages }})" {% if result.page >= result.total_pages %}disabled{% endif %}>末页</button>
+      <label style="display:flex;gap:6px;align-items:center">跳至
+        <input type="number" id="jump-page" min="1" max="{{ result.total_pages }}" value="{{ result.page }}" style="width:92px" onkeydown="if(event.key==='Enter'){event.preventDefault();jumpPage();}">
+        页
+      </label>
+      <button type="button" onclick="jumpPage()">跳转</button>
+    </div>
+  </div>
+  {% endif %}
+
+  <template id="policy-template">
+    <div class="row policy-row">
+      <label class="field">策略名<input type="text" data-field="policy_name_{i}"></label>
+      <label class="field">Pod 选择器<input type="text" data-field="policy_selector_{i}"></label>
+      <div class="checks">
+        <label><input type="checkbox" data-field="policy_ingress_{i}"> 入站</label>
+        <label><input type="checkbox" data-field="policy_egress_{i}"> 出站</label>
+      </div>
+      <label class="field">入站对端（每行一个）<textarea data-field="policy_ingress_peers_{i}"></textarea></label>
+      <label class="field">出站对端（每行一个）<textarea data-field="policy_egress_peers_{i}"></textarea></label>
+      <button type="button" class="btn-remove" onclick="removeRow(this)">删除行</button>
+    </div>
+  </template>
+
+  <script>
+    const MAX_POLICIES = {{ max_policies }};
+
+    function reindex(container) {
+      container.querySelectorAll(':scope > .row').forEach((row, i) => {
+        row.querySelectorAll('[data-field]').forEach(el => {
+          el.name = el.dataset.field.replace('{i}', i);
+          el.id = el.name;
+        });
+      });
+    }
+
+    function updatePolicyCount() {
+      const count = document.querySelectorAll('#policy-container > .row').length;
+      document.getElementById('policy-count').textContent = count;
+      document.getElementById('add-policy-btn').disabled = count >= MAX_POLICIES;
+    }
+
+    function addPolicy() {
+      const container = document.getElementById('policy-container');
+      if (container.querySelectorAll(':scope > .row').length >= MAX_POLICIES) return;
+      const node = document.getElementById('policy-template').content.cloneNode(true);
+      container.appendChild(node);
+      reindex(container);
+      updatePolicyCount();
+      setPage(1);
+    }
+
+    function removeRow(btn) {
+      btn.closest('.row').remove();
+      reindex(document.getElementById('policy-container'));
+      updatePolicyCount();
+      setPage(1);
+    }
+
+    function setPage(page) {
+      document.getElementById('page-input').value = page;
+    }
+
+    function goToPage(page) {
+      setPage(page);
+      reindex(document.getElementById('policy-container'));
+      document.getElementById('query-form').submit();
+    }
+
+    function jumpPage() {
+      const input = document.getElementById('jump-page');
+      const max = Number(input.max) || 1;
+      let page = parseInt(input.value, 10);
+      if (!Number.isFinite(page) || page < 1) page = 1;
+      if (page > max) page = max;
+      goToPage(page);
+    }
+
+    document.getElementById('query-form').addEventListener('submit', () => {
+      reindex(document.getElementById('policy-container'));
+    });
+
+    // 改动 Pod/策略/筛选后重新查询时回到第 1 页；翻页按钮不触发 input 事件
+    document.getElementById('query-form').addEventListener('input', () => {
+      setPage(1);
+    });
+
+    reindex(document.getElementById('policy-container'));
+    updatePolicyCount();
+  </script>
+</body>
+</html>

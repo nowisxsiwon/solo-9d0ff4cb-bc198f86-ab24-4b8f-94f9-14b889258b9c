@@ -98,6 +98,35 @@ def _indices(form: dict, prefix: str) -> List[int]:
     )
 
 
+def _policy_view(policy: dict) -> dict:
+    """策略视图行 -> 表单文本。"""
+    return {
+        "name": policy["name"],
+        "selector_text": policy["selector_text"],
+        "ingress": policy["ingress"],
+        "egress": policy["egress"],
+        "ingress_peers_text": policy["ingress_peers_text"],
+        "egress_peers_text": policy["egress_peers_text"],
+        "deletable": policy["deletable"],
+    }
+
+
+def seed_connectivity_view() -> dict:
+    """连通查询页内置场景：沿用清理页的策略表，Pod 以批量文本展示。"""
+    seed = seed_view()
+    policy_view = [_policy_view(item) for item in seed["policies"]]
+    pod_lines = "\n".join(
+        f"{pod['name']} {pod['labels_text']}" for pod in seed["pods"]
+    )
+    return {
+        "pods_text": pod_lines,
+        "policies": policy_view,
+        "source_filter": "",
+        "destination_filter": "",
+        "page_size": 25,
+    }
+
+
 def view_from_form(form: dict) -> dict:
     """保留用户在页面上输入的原始文本，用于校验失败或清理后重新渲染。"""
     pods = []

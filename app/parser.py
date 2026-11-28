@@ -58,44 +58,54 @@ def _parse_peer_block(text: str, location: str) -> List[List[Tuple[str, str]]]:
     return peers
 
 
-def parse_form(form: dict) -> Tuple[Dict[str, Labels], List[Policy], List[bool]]:
-    """解析整页表单。
+def parse_label_filter(text: str, location: str) -> List[Tuple[str, str]]:
+    """解析等值标签筛选条件；留空表示不筛选。"""
+    return _parse_label_block(text, location)
 
-    表单字段（下标由前端在提交时重新编号，保证连续）：
-    pod_name_<i>, pod_labels_<i>
-    policy_name_<i>, policy_selector_<i>, policy_ingress_<i>,
-    policy_egress_<i>, policy_ingress_peers_<i>, policy_egress_peers_<i>,
-    policy_deletable_<i>
+
+def parse_bulk_pods(text: str) -> Dict[str, Labels]:
+    """解析批量粘贴的 Pod 文本：每行一个 Pod，名称与标签用空白分隔。
+
+    行内格式：``name key=value,key=value``；标签之间也可用空白分隔
+    （``name key=value key=value``），标签可省略。空行与 ``#`` 开头的注释行忽略，
+    重复 Pod 名称视为输入错误。
     """
-    pod_indices = sorted(
-        {int(k.rsplit("_", 1)[1]) for k in form if k.startswith("pod_name_")}
-    )
-    policy_indices = sorted(
+    pods: Dict[str, Labels] = {}
+    for line_no, raw_line in enumerate((text or "").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [part for part in re.split(r"[,\s]+", line) if part]
+        name = parts[0]
+        labels_text = ",".join(parts[1:])
+        if not _NAME_RE.match(name):
+            raise FormError(
+                f"第 {line_no} 行：Pod 名称 “{name}” 仅允许字母数字及 _.- 且长度不超过 63"
+            )
+        if name in pods:
+            raise FormError(f"第 {line_no} 行：Pod 名称 “{name}” 重复")
+        pods[name] = dict(
+            _parse_label_block(labels_text, f"第 {line_no} 行 Pod “{name}” 的标签")
+        )
+    if not pods:
+        raise FormError("至少需要录入 1 个 Pod")
+    return pods
+
+
+def _policy_indices(form: dict) -> List[int]:
+    return sorted(
         {int(k.rsplit("_", 1)[1]) for k in form if k.startswith("policy_name_")}
     )
 
-    pods: Dict[str, Labels] = {}
-    for i in pod_indices:
-        name = (form.get(f"pod_name_{i}") or "").strip()
-        labels_text = form.get(f"pod_labels_{i}") or ""
-        if not name and not labels_text.strip():
-            continue  # 整行空白，忽略
-        if not name:
-            raise FormError(f"第 {i + 1} 个 Pod：名称不能为空")
-        if not _NAME_RE.match(name):
-            raise FormError(f"Pod “{name}”：名称仅允许字母数字及 _.- 且长度不超过 63")
-        if name in pods:
-            raise FormError(f"Pod 名称 “{name}” 重复")
-        pods[name] = dict(_parse_label_block(labels_text, f"Pod “{name}” 的标签"))
 
-    if not pods:
-        raise FormError("至少需要录入 1 个 Pod")
+def parse_policies(form: dict) -> List[Policy]:
+    """解析策略表（与清理页共用），不处理“可删”勾选。"""
+    policy_indices = _policy_indices(form)
 
     if len(policy_indices) > MAX_POLICIES:
         raise FormError(f"策略最多 {MAX_POLICIES} 条，当前有 {len(policy_indices)} 条")
 
     policies: List[Policy] = []
-    deletable: List[bool] = []
     for i in policy_indices:
         name = (form.get(f"policy_name_{i}") or "").strip()
         if not name:
@@ -134,9 +144,45 @@ def parse_form(form: dict) -> Tuple[Dict[str, Labels], List[Policy], List[bool]]
                 egress_peers=egress_peers,
             )
         )
-        deletable.append(bool(form.get(f"policy_deletable_{i}")))
 
     if not policies:
         raise FormError("至少需要录入 1 条策略")
 
+    return policies
+
+
+def parse_form(form: dict) -> Tuple[Dict[str, Labels], List[Policy], List[bool]]:
+    """解析完整清理表单（逐行 Pod 表 + 策略表 + 可删勾选）。
+
+    表单字段（下标由前端在提交时重新编号，保证连续）：
+    pod_name_<i>, pod_labels_<i>
+    policy_name_<i>, policy_selector_<i>, policy_ingress_<i>,
+    policy_egress_<i>, policy_ingress_peers_<i>, policy_egress_peers_<i>,
+    policy_deletable_<i>
+    """
+    pod_indices = sorted(
+        {int(k.rsplit("_", 1)[1]) for k in form if k.startswith("pod_name_")}
+    )
+
+    pods: Dict[str, Labels] = {}
+    for i in pod_indices:
+        name = (form.get(f"pod_name_{i}") or "").strip()
+        labels_text = form.get(f"pod_labels_{i}") or ""
+        if not name and not labels_text.strip():
+            continue  # 整行空白，忽略
+        if not name:
+            raise FormError(f"第 {i + 1} 个 Pod：名称不能为空")
+        if not _NAME_RE.match(name):
+            raise FormError(f"Pod “{name}”：名称仅允许字母数字及 _.- 且长度不超过 63")
+        if name in pods:
+            raise FormError(f"Pod 名称 “{name}” 重复")
+        pods[name] = dict(_parse_label_block(labels_text, f"Pod “{name}” 的标签"))
+
+    if not pods:
+        raise FormError("至少需要录入 1 个 Pod")
+
+    policies = parse_policies(form)
+    deletable = [
+        bool(form.get(f"policy_deletable_{i}")) for i in _policy_indices(form)
+    ]
     return pods, policies, deletable

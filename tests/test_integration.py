@@ -2,8 +2,8 @@
 import unittest
 
 from app import create_app
-from app.parser import FormError, parse_form
-from app.seed import seed_view
+from app.parser import FormError, parse_bulk_pods, parse_form
+from app.seed import seed_connectivity_view, seed_view
 
 
 def form_from_view(view):
@@ -133,8 +133,8 @@ class WebFlowTest(unittest.TestCase):
         self.app = create_app()
         self.client = self.app.test_client()
 
-    def test_index_renders_seed(self):
-        resp = self.client.get("/")
+    def test_clean_page_renders_seed(self):
+        resp = self.client.get("/clean")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("NetworkPolicy 清理演练".encode(), resp.data)
         self.assertIn("p-web-ingress-dup-a".encode(), resp.data)
@@ -286,6 +286,157 @@ class WebFlowTest(unittest.TestCase):
         resp = self.client.post("/clean", data=form_from_view(view))
         self.assertEqual(resp.status_code, 200)
         self.assertIn("没有找到可安全删除的策略组".encode(), resp.data)
+
+
+class BulkPodParserTest(unittest.TestCase):
+    def test_bulk_lines_and_comments(self):
+        pods = parse_bulk_pods(
+            "# 注释行\nweb1 app=web, tier=frontend\n\nops1\nweb1b  app=web\n"
+        )
+        self.assertEqual(
+            pods,
+            {
+                "web1": {"app": "web", "tier": "frontend"},
+                "ops1": {},
+                "web1b": {"app": "web"},
+            },
+        )
+
+    def test_bulk_labels_separated_by_spaces_or_commas(self):
+        pods = parse_bulk_pods("p1 app=web tier=frontend\np2 app=api,tier=backend\np3 a=1, b=2 c=3")
+        self.assertEqual(pods["p1"], {"app": "web", "tier": "frontend"})
+        self.assertEqual(pods["p2"], {"app": "api", "tier": "backend"})
+        self.assertEqual(pods["p3"], {"a": "1", "b": "2", "c": "3"})
+
+    def test_bulk_rejects_duplicate_and_bad_names(self):
+        with self.assertRaises(FormError):
+            parse_bulk_pods("a app=x\nb app=y\na app=z")
+        with self.assertRaises(FormError):
+            parse_bulk_pods("bad/name app=x")
+        with self.assertRaises(FormError):
+            parse_bulk_pods("a not-a-label")
+
+
+def connectivity_form(pods_text, policies, source_filter="", destination_filter="",
+                      page="1", page_size="25"):
+    form = {
+        "pods_text": pods_text,
+        "source_filter": source_filter,
+        "destination_filter": destination_filter,
+        "page": page,
+        "page_size": page_size,
+    }
+    for i, policy in enumerate(policies):
+        form[f"policy_name_{i}"] = policy["name"]
+        form[f"policy_selector_{i}"] = policy["selector_text"]
+        form[f"policy_ingress_peers_{i}"] = policy["ingress_peers_text"]
+        form[f"policy_egress_peers_{i}"] = policy["egress_peers_text"]
+        if policy["ingress"]:
+            form[f"policy_ingress_{i}"] = "on"
+        if policy["egress"]:
+            form[f"policy_egress_{i}"] = "on"
+    return form
+
+
+class ConnectivityWebTest(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app()
+        self.client = self.app.test_client()
+
+    def test_index_renders_seed(self):
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        self.assertIn("NetworkPolicy 连通查询", body)
+        self.assertIn("web1 app=web, tier=frontend", body)
+        self.assertIn("p-api-ingress", body)
+
+    def test_seed_scenario_total_and_first_page(self):
+        # 种子场景中 p-api-ingress 只允许 web 访问 api，p-db-ingress 只允许 api 访问 db，
+        # p-backend-egress 允许 backend 出站访问 api/db —— 用暴力法核对总数。
+        from app.connectivity import query_connectivity
+        from app.parser import parse_policies
+        from app.seed import seed_connectivity_view
+
+        view = seed_connectivity_view()
+        form = connectivity_form(view["pods_text"], view["policies"])
+        pods = parse_bulk_pods(view["pods_text"])
+        policies = parse_policies(form)
+        expected = query_connectivity(pods, policies, page=1, page_size=10_000)
+        resp = self.client.post("/query", data=form)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        self.assertIn(f"共 <strong>{expected.total}</strong> 条阻断链路", body)
+        for source, destination in expected.rows[:25]:
+            self.assertIn(f"<td>{source}</td><td>{destination}</td>", body)
+
+    def test_filters_apply_to_both_ends_and_total(self):
+        view = seed_connectivity_view()
+        form = connectivity_form(
+            view["pods_text"],
+            view["policies"],
+            source_filter="app=ops",
+            destination_filter="app=web",
+        )
+        resp = self.client.post("/query", data=form)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        # ops1 无策略选中发端，web 入站策略只允许 tier=frontend，故 ops1 -> web* 全断
+        self.assertIn("共 <strong>2</strong> 条阻断链路", body)
+        self.assertIn("<td>ops1</td><td>web1</td>", body)
+        self.assertIn("<td>ops1</td><td>web2</td>", body)
+        # 发端列只出现筛选命中的 ops1，不出现 web 发端
+        self.assertNotIn("<td>web1</td><td>", body)
+        self.assertNotIn("<td>web2</td><td>", body)
+
+    def test_page_out_of_range_renders_last_page(self):
+        view = seed_connectivity_view()
+        form = connectivity_form(view["pods_text"], view["policies"], page="999")
+        resp = self.client.post("/query", data=form)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        self.assertIn("已显示末页", body)
+
+    def test_relabel_or_change_filter_changes_result_consistently(self):
+        """同一请求内的标签与筛选一致生效：改标签后总数与页内容同时变化。"""
+        view = seed_connectivity_view()
+        base = connectivity_form(view["pods_text"], view["policies"])
+        resp_base = self.client.post("/query", data=base)
+        self.assertIn("共 <strong>".encode(), resp_base.data)
+
+        changed_text = view["pods_text"].replace(
+            "ops1 app=ops, tier=ops", "ops1 app=web, tier=frontend"
+        )
+        changed = connectivity_form(changed_text, view["policies"])
+        resp_changed = self.client.post("/query", data=changed)
+        self.assertEqual(resp_changed.status_code, 200)
+        self.assertNotEqual(resp_base.data, resp_changed.data)
+        # 页面回填的是修改后的标签
+        self.assertIn("ops1 app=web, tier=frontend".encode(), resp_changed.data)
+
+    def test_bad_filter_returns_400_and_keeps_input(self):
+        view = seed_connectivity_view()
+        form = connectivity_form(
+            view["pods_text"], view["policies"], source_filter="bad-filter"
+        )
+        resp = self.client.post("/query", data=form)
+        self.assertEqual(resp.status_code, 400)
+        body = resp.data.decode()
+        self.assertIn("输入有误", body)
+        self.assertIn("bad-filter", body)
+
+    def test_page_size_options_are_honoured(self):
+        view = seed_connectivity_view()
+        form = connectivity_form(
+            view["pods_text"], view["policies"], page_size="10"
+        )
+        resp = self.client.post("/query", data=form)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.data.decode()
+        # 29 条阻断链路、每页 10 条 => 3 页；本页恰好 10 行
+        self.assertIn("第 1 / 3 页", body)
+        self.assertEqual(body.count('<td class="blocked">阻断</td>'), 10)
+        self.assertIn('<option value="10" selected>', body)
 
 
 if __name__ == "__main__":

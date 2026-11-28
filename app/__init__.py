@@ -1,8 +1,9 @@
-"""Flask 演练页：单命名空间 NetworkPolicy 等价清理。"""
+"""Flask 演练页：大规模连通查询（主页面）与 NetworkPolicy 等价清理。"""
 from __future__ import annotations
 
-from flask import Flask, render_template, request
+from flask import Flask, render_template, request, url_for
 
+from .connectivity_page import connectivity_bp
 from .parser import FormError, MAX_POLICIES, parse_form
 from .seed import seed_view, view_from_form
 from .solver import solve
@@ -11,8 +12,10 @@ from .solver import solve
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["MAX_POLICIES"] = MAX_POLICIES
+    # 连通查询注册在根路径（GET / 与 POST /query），等价清理放在 /clean
+    app.register_blueprint(connectivity_bp)
 
-    @app.get("/")
+    @app.get("/clean")
     def index():
         return render_template(
             "index.html",
@@ -20,6 +23,7 @@ def create_app() -> Flask:
             result=None,
             error=None,
             max_policies=MAX_POLICIES,
+            connectivity_url=url_for("connectivity.index"),
         )
 
     @app.get("/healthz")
@@ -40,6 +44,7 @@ def create_app() -> Flask:
                     result=None,
                     error=str(exc),
                     max_policies=MAX_POLICIES,
+                    connectivity_url=url_for("connectivity.index"),
                 ),
                 400,
             )
@@ -50,6 +55,7 @@ def create_app() -> Flask:
             result=result,
             error=None,
             max_policies=MAX_POLICIES,
+            connectivity_url=url_for("connectivity.index"),
         )
 
     return app
